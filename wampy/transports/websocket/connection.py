@@ -379,32 +379,53 @@ class WebSocket(Transport, ParseUrlMixin):
 
 
 class SecureWebSocket(WebSocket):
-    def __init__(self, server_url, certificate_path, ipv=4):
+    def __init__(self, server_url, certificate_path=None, ipv=4):
         super(SecureWebSocket, self).__init__(server_url=server_url, ipv=ipv)
 
-        # PROTOCOL_TLSv1_1 and PROTOCOL_TLSv1_2 are only available if Python is
-        # linked with OpenSSL 1.0.1 or later.
-        try:
-            self.ssl_version = ssl.PROTOCOL_TLSv1_2
-        except AttributeError:
-            raise WampyError("Your Python Environment does not support TLS")
-
+        # a CA bundle, or the Router's own (e.g. self-signed) certificate,
+        # to trust. When not given, the system's trusted CAs are used.
         self.certificate = certificate_path
+        self.ssl_context = self._create_ssl_context(certificate_path)
+
+    @staticmethod
+    def _create_ssl_context(certificate_path):
+        # ``create_default_context`` verifies the certificate chain *and*
+        # that the certificate matches the hostname being connected to,
+        # and uses Python's current secure cipher defaults.
+        context = ssl.create_default_context(
+            purpose=ssl.Purpose.SERVER_AUTH, cafile=certificate_path,
+        )
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        return context
 
     def _connect(self):
-        _socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        wrapped_socket = ssl.wrap_socket(
-            _socket,
-            ssl_version=self.ssl_version,
-            ciphers="ECDH+AESGCM:DH+AESGCM:ECDH+AES256:DH+AES256:ECDH+AES128:\
-            DH+AES:ECDH+3DES:DH+3DES:RSA+AES:RSA+3DES:!ADH:!AECDH:!MD5:!DSS",
-            cert_reqs=ssl.CERT_REQUIRED,
-            ca_certs=self.certificate,
+        if self.ipv == 4:
+            family = socket.AF_INET
+        elif self.ipv == 6:
+            family = socket.AF_INET6
+        else:
+            raise WampyError("unknown IPV: {}".format(self.ipv))
+
+        _socket = socket.socket(family, socket.SOCK_STREAM)
+        # ``server_hostname`` enables SNI and is what the certificate is
+        # checked against.
+        wrapped_socket = self.ssl_context.wrap_socket(
+            _socket, server_hostname=self.host,
         )
 
         try:
             wrapped_socket.connect((self.host, self.port))
+        except ssl.SSLCertVerificationError as exc:
+            wrapped_socket.close()
+            logger.error(
+                'TLS certificate for %s:%s failed verification: %s',
+                self.host, self.port, exc.verify_message,
+            )
+            raise
         except socket_error as exc:
+            wrapped_socket.close()
             if exc.errno == 61:
                 logger.error(
                     'unable to connect to %s:%s', self.host, self.port

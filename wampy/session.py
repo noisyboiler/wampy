@@ -244,42 +244,73 @@ class Session(ParseUrlMixin):
         # raise if Router aborts handshake or we cannot respond to a
         # Challenge.
         if message_obj.WAMP_CODE == Abort.WAMP_CODE:
-            # gracefully shut down the Client and raise
-            self.connection.disconnect()
-            self._managed_thread.kill()
-            raise WampyError(message_obj.message)
+            self._abort_handshake(message_obj.message)
 
         if message_obj.WAMP_CODE == Challenge.WAMP_CODE:
-            if 'WAMPYSECRET' not in os.environ:
-                raise WampyError(
-                    "Wampy requires a client's secret to be "
-                    "in the environment as ``WAMPYSECRET``"
-                )
-
-            secret = os.environ['WAMPYSECRET']
-            if message_obj.auth_method == 'ticket':
-                logger.info("proceeding with ticket authentication method")
-                message = Authenticate(secret)
-            else:
-                logger.info("assuming wampcra authentication method")
-                challenge_data = message_obj.challenge
-                signature = compute_wcs(secret, str(challenge_data))
-                message = Authenticate(signature.decode("utf-8"))
-
+            message = self._respond_to_challenge(message_obj)
             self.send_message(message)
             message_obj = self.recv_message()
 
             # raise if Router aborts handshake or we cannot respond to a
             # Challenge.
             if message_obj.WAMP_CODE == Abort.WAMP_CODE:
-                # gracefully shut down the Client and raise
-                self.connection.disconnect()
-                self._managed_thread.kill()
-                raise WampyError(message_obj.message)
+                self._abort_handshake(message_obj.message)
             elif message_obj.WAMP_CODE == Welcome.WAMP_CODE:
                 logger.info(
                     "%s has been Authenticated and Welcomed", self.client_name,
                 )
+
+    # the only authentication methods wampy knows how to answer
+    SUPPORTED_AUTH_METHODS = ('ticket', 'wampcra')
+
+    def _respond_to_challenge(self, challenge):
+        """ Build the AUTHENTICATE reply to a CHALLENGE.
+
+        The Router chooses the method, but it must be one this Client
+        offered in HELLO. Otherwise a Router, or anyone impersonating one,
+        could downgrade a ``wampcra`` Client to ``ticket`` and receive its
+        secret in plain text.
+
+        """
+        auth_method = challenge.auth_method
+        offered = self.roles.get('authmethods') or []
+
+        if auth_method not in offered:
+            self._abort_handshake(
+                'Router challenged with authentication method "{}" but '
+                'this Client only offered {}: refusing to authenticate'.format(
+                    auth_method, offered,
+                )
+            )
+
+        if auth_method not in self.SUPPORTED_AUTH_METHODS:
+            self._abort_handshake(
+                'authentication method "{}" is not supported by '
+                'wampy'.format(auth_method)
+            )
+
+        if 'WAMPYSECRET' not in os.environ:
+            self._abort_handshake(
+                "Wampy requires a client's secret to be "
+                "in the environment as ``WAMPYSECRET``"
+            )
+
+        secret = os.environ['WAMPYSECRET']
+
+        if auth_method == 'ticket':
+            logger.info("proceeding with ticket authentication method")
+            return Authenticate(secret)
+
+        logger.info("proceeding with wampcra authentication method")
+        signature = compute_wcs(secret, str(challenge.challenge))
+        return Authenticate(signature.decode("utf-8"))
+
+    def _abort_handshake(self, reason):
+        # gracefully shut down the Client and raise
+        self.connection.stop_pinging()
+        self.connection.disconnect()
+        self._managed_thread.kill()
+        raise WampyError(reason)
 
     def _say_goodbye(self, goodbye_from):
         logger.info("%s is saying GoodBye", goodbye_from)
