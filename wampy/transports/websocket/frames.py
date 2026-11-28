@@ -142,7 +142,7 @@ class Frame(object):
             else:
                 payload_str = self._raw_bytes[6:].decode('utf-8')
         except UnicodeDecodeError:
-            logger.error('cannot decode %s', self.raw_bytes)
+            logger.error('cannot decode %s', self._raw_bytes)
             raise
 
         return payload_str
@@ -188,8 +188,9 @@ class FrameFactory(object):
                 required_bytes=payload_length_indicator
             )
 
-        # unpack the buffered buffered_bytes into an integer
-        body_length = unpack_from(">h", available_bytes_for_body)[0]
+        # unpack the 16-bit extended payload length. it is *unsigned*
+        # (RFC 6455 5.2), so lengths of 32768-65535 must not go negative.
+        body_length = unpack_from("!H", available_bytes_for_body)[0]
 
         if payload_length_indicator < 126:
             # then we have enough knowlege about the payload length as it's

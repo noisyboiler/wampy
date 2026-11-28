@@ -4,6 +4,7 @@
 
 import logging
 import os
+from time import monotonic
 
 from wampy.auth import compute_wcs
 from wampy.backends import async_adapter
@@ -12,8 +13,8 @@ from wampy.errors import (
     WampProtocolError,
 )
 from wampy.messages import (
-    Abort, Authenticate, Cancel, Challenge, Hello, Goodbye, Register,
-    Subscribe, Welcome,
+    Abort, Authenticate, Call, Cancel, Challenge, Error, Hello, Goodbye,
+    Register, Result, Subscribe, Welcome,
 )
 
 from wampy.mixins import ParseUrlMixin
@@ -101,8 +102,17 @@ class Session(ParseUrlMixin):
         self._managed_thread = None
         # the MessageHandler is responsible for putting messages on
         # to this queue which are then returned to the Client. The
-        # queue is shared between the green threads.
-        self._message_queue = async_adapter.message_queue
+        # queue is shared between this Session's green threads only:
+        # every Session must have its own, else Clients in the same
+        # process can receive each other's messages.
+        self._message_queue = async_adapter.queue()
+        # Call responses that arrived while a *different* request was
+        # being waited for, keyed by request ID.
+        self._pending_responses = {}
+        # request IDs of Calls that wampy timed out and cancelled. A late
+        # response to one of these must be dropped, not handed to the next
+        # Call.
+        self._abandoned_request_ids = set()
         self._listen()
 
     @property
@@ -132,8 +142,8 @@ class Session(ParseUrlMixin):
         # Messages are passed from the MessageHandler to a queue on the
         # Client.
         try:
-            message = async_adapter.receive_message(
-                timeout=timeout or self.call_timeout,
+            message = self._wait_for_response(
+                source_request_id, timeout or self.call_timeout,
             )
         except WampProtocolError as wamp_err:
             logger.error(wamp_err)
@@ -143,6 +153,7 @@ class Session(ParseUrlMixin):
                 logger.warning(
                     'cancelling Call after wampy timed the Call out'
                 )
+                self._abandoned_request_ids.add(source_request_id)
                 cancelation = Cancel(request_id=source_request_id)
                 self.send_message(cancelation)
             raise
@@ -152,6 +163,73 @@ class Session(ParseUrlMixin):
             raise
 
         return message
+
+    # how long to block on the queue at a time, so that a response stashed
+    # by another waiting gthread is noticed promptly.
+    _POLL_INTERVAL = 0.05
+
+    def _wait_for_response(self, source_request_id, timeout):
+        """ Return the next message for this waiter.
+
+        When ``source_request_id`` is given, only a message without a
+        request ID (e.g. GOODBYE) or a response to that request is
+        returned. Responses to other Calls are kept for their own
+        waiters, and late responses to cancelled Calls are dropped.
+
+        """
+        deadline = monotonic() + timeout
+
+        while True:
+            if source_request_id in self._pending_responses:
+                return self._pending_responses.pop(source_request_id)
+
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise WampyTimeOutError(
+                    "no message returned (timed-out in {})".format(timeout)
+                )
+
+            try:
+                message = async_adapter.receive_message(
+                    timeout=min(remaining, self._POLL_INTERVAL),
+                    message_queue=self._message_queue,
+                )
+            except WampyTimeOutError:
+                continue
+
+            request_id = getattr(message, 'request_id', None)
+
+            if request_id in self._abandoned_request_ids:
+                self._abandoned_request_ids.discard(request_id)
+                logger.warning(
+                    'dropping late response to cancelled request %s: %s',
+                    request_id, message.message,
+                )
+                continue
+
+            if (
+                source_request_id is None or request_id is None or
+                request_id == source_request_id
+            ):
+                return message
+
+            if self._is_call_response(message):
+                # another gthread is waiting on this Call
+                self._pending_responses[request_id] = message
+            else:
+                logger.warning(
+                    'dropping response to request %s whilst waiting for '
+                    '%s: %s', request_id, source_request_id, message.message,
+                )
+
+    @staticmethod
+    def _is_call_response(message):
+        if message.WAMP_CODE == Result.WAMP_CODE:
+            return True
+        return (
+            message.WAMP_CODE == Error.WAMP_CODE and
+            message.request_type == Call.WAMP_CODE
+        )
 
     def _say_hello(self):
         details = self.roles

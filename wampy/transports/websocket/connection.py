@@ -119,7 +119,10 @@ class WebSocket(Transport, ParseUrlMixin):
                     # data, so the frame is not returned.
                     # Still it must be handled or the server will close the
                     # connection.
-                    async_adapter.spawn(self.handle_ping(ping_frame=frame))
+                    # The Pong is sent inline rather than from a spawned
+                    # gthread so that it cannot interleave with another
+                    # frame being written to the socket.
+                    self.handle_ping(ping_frame=frame)
                     received_bytes = bytearray()
                     continue
                 if frame.opcode == frame.OPCODE_PONG:
