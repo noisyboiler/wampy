@@ -175,6 +175,9 @@ class MessageHandler(object):
             )
             logger.error("returning with Error: %s", error_message)
             self.session.send_message(error_message)
+            # the ERROR *is* the response to the INVOCATION: a YIELD must
+            # not also be sent for the same request.
+            return
 
         result_kwargs = {}
         result_kwargs['message'] = result

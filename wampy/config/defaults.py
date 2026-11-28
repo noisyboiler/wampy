@@ -29,10 +29,25 @@ if async_name not in EVENT_LOOP_BACKENDS:
         ),
     )
 
-heartbeat = os.environ.get(
+
+def _seconds_from_env(name, default):
+    # environment variables are always strings, but these values are
+    # compared with and passed to numeric APIs (e.g. ``heartbeat > 0``).
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise WampyError(
+            '{} must be a number of seconds, got "{}"'.format(name, value)
+        )
+
+
+heartbeat = _seconds_from_env(
     'WEBSOCKET_HEARTBEAT', DEFAULT_HEARTBEAT_SECONDS,
 )
 
-heartbeat_timeout = os.environ.get(
+heartbeat_timeout = _seconds_from_env(
     'HEARTBEAT_TIMEOUT_SECONDS', DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
 )

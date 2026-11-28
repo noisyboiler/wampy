@@ -11,8 +11,12 @@ from wampy.interfaces import Async
 
 class Gevent(Async):
 
-    def __init__(self, message_queue=gevent.queue.Queue()):
-        self.message_queue = message_queue
+    def __init__(self, message_queue=None):
+        # never share a default queue between instances
+        self.message_queue = (
+            message_queue if message_queue is not None
+            else gevent.queue.Queue()
+        )
 
     def __str__(self):
         return 'GeventAsyncAdapter'
@@ -28,9 +32,11 @@ class Gevent(Async):
     def QueueEmpty(self):
         return gevent.queue.Empty
 
-    def receive_message(self, timeout):
+    def receive_message(self, timeout, message_queue=None):
+        if message_queue is None:
+            message_queue = self.message_queue
         try:
-            message = self._wait_for_message(timeout)
+            message = self._wait_for_message(timeout, message_queue)
         except gevent.Timeout:
             raise WampyTimeOutError(
                 "no message returned (timed-out in {})".format(timeout)
@@ -44,10 +50,8 @@ class Gevent(Async):
     def sleep(self, time=0):
         gevent.sleep(time)
 
-    def _wait_for_message(self, timeout):
+    def _wait_for_message(self, timeout, q):
         # executed every time a Client expects to recieve a Message
-        q = self.message_queue
-
         with gevent.Timeout(timeout):
             while q.qsize() == 0:
                 gevent.sleep()

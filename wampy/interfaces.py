@@ -35,7 +35,7 @@ class Async(object):
         pass
 
     @abc.abstractmethod
-    def receive_message(self, timeout):
+    def receive_message(self, timeout, message_queue=None):
         pass
 
     @abc.abstractmethod
